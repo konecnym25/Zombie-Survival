@@ -8,9 +8,9 @@ FIRST_WAVE_DELAY = 3.0
 BREAK_DELAY = 4.0
 
 
-def compose_wave(wave: int, rng: random.Random) -> List[str]:
+def compose_wave(wave: int, rng: random.Random, players: int = 1) -> List[str]:
     """Seznam typů zombíků pro danou vlnu; s vlnou jich přibývá a objevují se silnější druhy."""
-    count = int(6 + 3.5 * (wave - 1))
+    count = int((6 + 3.5 * (wave - 1)) * (1 + 0.6 * (players - 1)))
     runner_chance = 0.0 if wave < 2 else min(0.35, 0.07 * (wave - 1))
     brute_chance = 0.0 if wave < 3 else min(0.18, 0.03 * (wave - 2))
     kinds = []
@@ -35,8 +35,9 @@ class WaveUpdate(NamedTuple):
 
 
 class WaveManager:
-    def __init__(self, rng: random.Random):
+    def __init__(self, rng: random.Random, players: int = 1):
         self.rng = rng
+        self.players = players
         self.wave = 0
         self.queue: List[str] = []
         self.active = False
@@ -45,7 +46,8 @@ class WaveManager:
 
     @property
     def max_alive(self) -> int:
-        return min(55, 10 + 3 * max(1, self.wave))
+        extra = self.players - 1
+        return min(55 + 15 * extra, 10 + 3 * max(1, self.wave) + 6 * extra)
 
     @property
     def spawn_interval(self) -> float:
@@ -56,7 +58,7 @@ class WaveManager:
             self.break_timer -= dt
             if self.break_timer <= 0:
                 self.wave += 1
-                self.queue = compose_wave(self.wave, self.rng)
+                self.queue = compose_wave(self.wave, self.rng, self.players)
                 self.active = True
                 self.spawn_timer = 0.5
                 return WaveUpdate(started=True)

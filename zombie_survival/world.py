@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import random
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import pygame
 from pygame.math import Vector2
@@ -33,6 +33,9 @@ class World:
         self.buildings: List[pygame.Rect] = self._make_buildings()
         self.props: List[tuple] = self._make_props()
         self.obstacles: List[pygame.Rect] = list(self.buildings) + [rect for _, rect in self.props]
+        self.stall, self.stall_side = self._make_stall()
+        self.obstacles.append(self.stall)
+        self.shop_pos = Vector2(self.stall.center)
         self.ground = self._render()
 
     # ---------- generování ----------
@@ -71,6 +74,58 @@ class World:
             props.append((kind, rect))
         return props
 
+    def _make_stall(self) -> Tuple[pygame.Rect, str]:
+        """Stánek obchodníka přisazený ke zdi některé budovy; před ním musí zůstat volné místo pro zákazníky."""
+        rng = self.rng
+        margin = S.WORLD_MARGIN + 60
+        inner = pygame.Rect(margin, margin, self.width - 2 * margin, self.height - 2 * margin)
+        buildings = list(self.buildings)
+        rng.shuffle(buildings)
+        for building in buildings:
+            for side in rng.sample("snwe", 4):
+                shift = rng.randint(-60, 60)
+                if side in "sn":
+                    rect = pygame.Rect(building.centerx - 50 + shift, building.bottom if side == "s" else building.top - 40, 100, 40)
+                    front = pygame.Rect(rect.x, rect.bottom, rect.w, 80) if side == "s" else pygame.Rect(rect.x, rect.y - 80, rect.w, 80)
+                else:
+                    rect = pygame.Rect(building.right if side == "e" else building.left - 40, building.centery - 50 + shift, 40, 100)
+                    front = pygame.Rect(rect.right, rect.y, 80, rect.h) if side == "e" else pygame.Rect(rect.x - 80, rect.y, 80, rect.h)
+                if not (inner.contains(rect) and inner.contains(front)):
+                    continue
+                others = self.props_rects()
+                if any(rect.colliderect(o.inflate(60, 60)) or front.colliderect(o) for o in others):
+                    continue
+                if any(rect.colliderect(b.inflate(60, 60)) or front.colliderect(b) for b in self.buildings if b is not building):
+                    continue
+                return rect, side
+        rect = pygame.Rect(0, 0, 100, 40)  # nouzově vedle startu
+        rect.center = (int(self.spawn_point.x), int(self.spawn_point.y) - 300)
+        return rect, "s"
+
+    def props_rects(self) -> List[pygame.Rect]:
+        return [rect for _, rect in self.props]
+
+    def _draw_stall(self, surf) -> None:
+        rect, side = self.stall, self.stall_side
+        self._shadow(surf, rect, 8)
+        pygame.draw.rect(surf, (110, 76, 44), rect)
+        horizontal = rect.width > rect.height
+        length = rect.width if horizontal else rect.height
+        awning = rect.inflate(-8, -8)
+        for i in range(0, length - 8, 12):
+            color = (205, 55, 45) if (i // 12) % 2 == 0 else (238, 232, 220)
+            stripe = pygame.Rect(awning.x + i, awning.y, 12, awning.height) if horizontal else pygame.Rect(awning.x, awning.y + i, awning.width, 12)
+            pygame.draw.rect(surf, color, stripe.clip(awning))
+        pygame.draw.rect(surf, (60, 40, 22), rect, 3)
+        # bedničky se zbožím na straně k zákazníkům
+        for k in range(3):
+            if side in "sn":
+                box = pygame.Rect(rect.x + 14 + k * 30, rect.bottom if side == "s" else rect.y - 12, 22, 12)
+            else:
+                box = pygame.Rect(rect.right if side == "e" else rect.x - 12, rect.y + 14 + k * 30, 12, 22)
+            pygame.draw.rect(surf, (150, 110, 60), box)
+            pygame.draw.rect(surf, (70, 48, 26), box, 2)
+
     # ---------- vykreslení ----------
     def _render(self) -> pygame.Surface:
         rng = self.rng
@@ -95,6 +150,7 @@ class World:
             self._draw_building(surf, building)
         for kind, rect in self.props:
             self._draw_prop(surf, kind, rect)
+        self._draw_stall(surf)
         self._draw_border(surf)
         return surf
 
@@ -236,14 +292,24 @@ class World:
         box = pygame.Rect(int(point.x - radius), int(point.y - radius), int(radius * 2), int(radius * 2))
         return box.collidelist(self.obstacles) == -1
 
-    def spawn_position(self, player_pos: Vector2, view: pygame.Rect) -> Vector2:
-        """Bod mimo obrazovku; z několika kandidátů se bere ten nejblíž hráči."""
+    def spawn_position(self, player_pos: Vector2, view: pygame.Rect, others: Sequence[Vector2] = ()) -> Vector2:
+        """Bod mimo obrazovku; z několika kandidátů se bere ten nejblíž hráči.
+
+        others jsou pozice dalších hráčů (multiplayer): zombík se nesmí objevit v jejich záběru.
+        """
         rng = self.rng
-        hidden = view.inflate(120, 120)
+        hidden = [view.inflate(120, 120)]
+        for other in others:
+            rect = pygame.Rect(0, 0, S.SCREEN_W + 120, S.SCREEN_H + 120)
+            rect.center = (int(other.x), int(other.y))
+            hidden.append(rect)
+        anchors = [player_pos, *others]
         candidates = []
         for _ in range(60):
             point = Vector2(rng.uniform(0, self.width), rng.uniform(0, self.height))
-            if not self.is_free(point, 28) or hidden.collidepoint(point) or point.distance_to(player_pos) < 400:
+            if not self.is_free(point, 28) or any(r.collidepoint(point) for r in hidden):
+                continue
+            if any(point.distance_to(a) < 400 for a in anchors):
                 continue
             candidates.append(point)
             if len(candidates) >= 6:
@@ -252,7 +318,7 @@ class World:
             return min(candidates, key=lambda p: p.distance_squared_to(player_pos))
         for _ in range(200):
             point = Vector2(rng.uniform(0, self.width), rng.uniform(0, self.height))
-            if self.is_free(point, 28) and point.distance_to(player_pos) > 250:
+            if self.is_free(point, 28) and all(point.distance_to(a) > 250 for a in anchors):
                 return point
         return Vector2(S.WORLD_MARGIN + 40, S.WORLD_MARGIN + 40)
 

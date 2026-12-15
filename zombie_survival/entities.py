@@ -5,13 +5,14 @@ import itertools
 import math
 import random
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import pygame
 from pygame.math import Vector2
 
 from . import settings as S
 from . import ui
+from .attachments import ATTACHMENTS
 from .utils import clamp, draw_shadow, lerp_color
 from .weapons import SWITCH_DELAY, WEAPON_ORDER, WEAPONS, Weapon, WeaponSpec
 
@@ -21,14 +22,16 @@ DETOUR_MEMORY = 1.5  # jak dlouho si pamatuje stranu objezdu po posledním stře
 
 
 class Bullet:
-    def __init__(self, pos: Vector2, direction: Vector2, spec: WeaponSpec, speed_factor: float = 1.0):
+    def __init__(self, pos: Vector2, direction: Vector2, spec: WeaponSpec, speed_factor: float = 1.0,
+                 damage_mult: float = 1.0, owner: int = 0):
         self.pos = Vector2(pos)
         self.prev = Vector2(pos)
         self.vel = direction * spec.bullet_speed * speed_factor
-        self.damage = spec.damage
+        self.damage = spec.damage * damage_mult
         self.knockback = spec.knockback
         self.pierce_left = spec.pierce
         self.dist_left = spec.range
+        self.owner = owner
         self.hit_ids: set = set()
         self.alive = True
 
@@ -48,15 +51,28 @@ class Bullet:
         pygame.draw.line(surface, (255, 250, 220), self.pos - self.vel.normalize() * 8 - cam, self.pos - cam, 2)
 
 
+PLAYER_COLORS = ((58, 104, 150), (176, 72, 62), (68, 150, 84), (196, 160, 54))
+
+
 class Player:
-    def __init__(self, pos: Vector2):
+    def __init__(self, pos: Vector2, pid: int = 0, name: str = ""):
         self.pos = Vector2(pos)
+        self.pid = pid
+        self.name = name
+        self.color = PLAYER_COLORS[pid % len(PLAYER_COLORS)]
         self.radius = S.PLAYER_RADIUS
         self.max_hp = S.PLAYER_MAX_HP
         self.hp = float(self.max_hp)
         self.angle = 0.0
         self.weapons = {"pistol": Weapon(WEAPONS["pistol"])}
         self.current = "pistol"
+        self.grenades = S.GRENADE_START
+        self.cash = 0
+        self.backpack: Dict[str, int] = {}  # přílepky, které nejsou nasazené (klíč -> počet)
+        self.kills = 0
+        self.connected = True
+        self.fire_buffer = 0.0
+        self.throw_cooldown = 0.0
         self.hit_timer = 0.0
         self.flash = 0.0
         self.muzzle = 0.0
@@ -78,12 +94,13 @@ class Player:
         self.hit_timer = max(0.0, self.hit_timer - dt)
         self.flash = max(0.0, self.flash - dt)
         self.muzzle = max(0.0, self.muzzle - dt)
+        self.throw_cooldown = max(0.0, self.throw_cooldown - dt)
         self.weapon.update(dt)
 
-    def move(self, dt: float, direction: Vector2, world) -> None:
+    def move(self, dt: float, direction: Vector2, world, speed_mult: float = 1.0) -> None:
         if direction.length_squared() > 0:
-            self.pos += direction.normalize() * S.PLAYER_SPEED * dt
-            self.walk_phase += dt * 11
+            self.pos += direction.normalize() * S.PLAYER_SPEED * speed_mult * dt
+            self.walk_phase += dt * 11 * speed_mult
         world.resolve_circle(self.pos, self.radius)
 
     def aim_at(self, target: Vector2) -> None:
@@ -104,9 +121,9 @@ class Player:
         index = owned.index(self.current)
         return self.switch_to(owned[(index + step) % len(owned)])
 
-    def shoot(self, rng: random.Random) -> List[Bullet]:
+    def shoot(self, rng: random.Random, damage_mult: float = 1.0, free: bool = False, rate: float = 1.0) -> List[Bullet]:
         weapon = self.weapon
-        if not weapon.fire():
+        if not weapon.fire(free, rate):
             return []
         spec = weapon.spec
         bullets = []
@@ -114,7 +131,7 @@ class Player:
             angle = self.angle + math.radians(rng.uniform(-spec.spread, spec.spread))
             direction = Vector2(math.cos(angle), math.sin(angle))
             speed = rng.uniform(0.92, 1.08) if spec.pellets > 1 else 1.0
-            bullets.append(Bullet(self.pos + direction * self.radius, direction, spec, speed))
+            bullets.append(Bullet(self.pos + direction * self.radius, direction, spec, speed, damage_mult, self.pid))
         self.muzzle = 0.06
         return bullets
 
@@ -148,6 +165,38 @@ class Player:
     def needs_ammo(self) -> bool:
         return any(not w.spec.infinite and w.reserve < w.spec.max_reserve for w in self.weapons.values())
 
+    def add_grenades(self, amount: int = S.GRENADE_PACK) -> int:
+        added = max(0, min(amount, S.GRENADE_MAX - self.grenades))
+        self.grenades += added
+        return added
+
+    def add_attachment(self, key: str) -> None:
+        self.backpack[key] = self.backpack.get(key, 0) + 1
+
+    def equip(self, attachment_key: str, weapon_key: str) -> bool:
+        """Nasadí přílepek z batohu na zbraň; dosavadní přílepek ve stejném slotu se vrátí do batohu."""
+        weapon = self.weapons.get(weapon_key)
+        if weapon is None or attachment_key not in ATTACHMENTS or self.backpack.get(attachment_key, 0) <= 0:
+            return False
+        self.backpack[attachment_key] -= 1
+        if self.backpack[attachment_key] == 0:
+            del self.backpack[attachment_key]
+        previous = weapon.attach(attachment_key)
+        if previous:
+            self.add_attachment(previous)
+        return True
+
+    def unequip(self, weapon_key: str, slot: str) -> bool:
+        weapon = self.weapons.get(weapon_key)
+        if weapon is None or slot not in weapon.attachments:
+            return False
+        self.add_attachment(weapon.detach(slot))
+        return True
+
+    def revive(self, hp: float) -> None:
+        self.hp = min(float(self.max_hp), hp)
+        self.hit_timer = 1.5
+
     def draw(self, surface, cam: Vector2) -> None:
         pos = self.pos - cam
         center = (int(pos.x), int(pos.y))
@@ -159,14 +208,19 @@ class Player:
         for side in (-1, 1):
             foot = pos + perp * side * 8 + d * stride * side
             pygame.draw.circle(surface, (30, 30, 34), foot, 6)
-        body = lerp_color((58, 104, 150), (255, 140, 130), self.flash / 0.15) if self.flash > 0 else (58, 104, 150)
+        body = lerp_color(self.color, (255, 140, 130), self.flash / 0.15) if self.flash > 0 else self.color
+        outline = tuple(max(0, c - 28) for c in self.color)
         pygame.draw.circle(surface, body, center, self.radius)
-        pygame.draw.circle(surface, (30, 55, 85), center, self.radius, 2)
+        pygame.draw.circle(surface, outline, center, self.radius, 2)
         muzzle = pos + d * (10 + spec.length)
         for side in (-1, 1):
             hand = pos + d * (12 if side < 0 else spec.length - 4) + perp * (side * 3)
             pygame.draw.line(surface, SKIN, pos + perp * side * 11, hand, 6)
         pygame.draw.line(surface, spec.color, pos + d * 8, muzzle, 7)
+        if "optic" in self.weapon.attachments:
+            pygame.draw.line(surface, (20, 20, 24), pos + d * (spec.length * 0.35) + perp * 1, pos + d * (spec.length * 0.7) + perp * 1, 3)
+        if "barrel" in self.weapon.attachments:
+            pygame.draw.line(surface, (200, 200, 205), muzzle - d * 2, muzzle + d * 3, 8)
         pygame.draw.circle(surface, (40, 40, 44), center, 10)
         pygame.draw.circle(surface, SKIN, pos + d * 2, 7)
         if self.muzzle > 0:
@@ -339,13 +393,110 @@ class Zombie:
             pygame.draw.rect(surface, (200, 50, 40), (bar.x, bar.y, int(width * max(0.0, self.hp) / self.max_hp), 4))
 
 
-PICKUP_COLORS = {"health": (230, 60, 60), "ammo": (230, 200, 70), "weapon": (90, 170, 240)}
+class Grenade:
+    radius = 7
+
+    def __init__(self, pos: Vector2, vel: Vector2, owner: int = 0, fuse: float = S.GRENADE_FUSE):
+        self.pos = Vector2(pos)
+        self.vel = Vector2(vel)
+        self.owner = owner
+        self.fuse = fuse
+
+    @property
+    def exploded(self) -> bool:
+        return self.fuse <= 0
+
+    def update(self, dt: float, world) -> None:
+        self.fuse -= dt
+        step = self.vel * dt
+        for axis in (0, 1):
+            trial = Vector2(self.pos)
+            trial[axis] += step[axis]
+            if world.blocked_point(trial):
+                self.vel[axis] *= -0.45
+            else:
+                self.pos = trial
+        self.vel *= max(0.0, 1.0 - 2.4 * dt)
+
+    def draw(self, surface, cam: Vector2) -> None:
+        pos = self.pos - cam
+        center = (int(pos.x), int(pos.y))
+        draw_shadow(surface, center, self.radius)
+        pygame.draw.circle(surface, (62, 84, 52), center, self.radius)
+        pygame.draw.circle(surface, (30, 42, 28), center, self.radius, 2)
+        blink = self.fuse < 0.8 and int(self.fuse * 14) % 2 == 0
+        pygame.draw.circle(surface, (255, 70, 50) if blink else (150, 150, 150), (center[0], center[1] - 7), 3)
+
+
+class Barrel:
+    """Výbušný sud: po zničení vybuchne."""
+    radius = 16
+
+    def __init__(self, pos: Vector2):
+        self.id = next(_zombie_ids)
+        self.pos = Vector2(pos)
+        self.hp = 30.0
+        self.flash = 0.0
+        self.dead = False
+
+    def take_damage(self, amount: float, impulse: Optional[Vector2] = None) -> bool:
+        """Vrátí True, pokud sud právě vybuchl."""
+        if self.dead:
+            return False
+        self.hp -= amount
+        self.flash = 0.08
+        if self.hp <= 0:
+            self.dead = True
+            return True
+        return False
+
+    def update(self, dt: float) -> None:
+        self.flash = max(0.0, self.flash - dt)
+
+    def draw(self, surface, cam: Vector2) -> None:
+        pos = self.pos - cam
+        center = (int(pos.x), int(pos.y))
+        r = self.radius
+        draw_shadow(surface, center, r)
+        body = (205, 70, 50) if self.flash <= 0 else (255, 200, 180)
+        pygame.draw.circle(surface, body, center, r)
+        pygame.draw.circle(surface, (110, 30, 24), center, r, 3)
+        pygame.draw.circle(surface, (150, 45, 34), center, r - 6, 2)
+        pygame.draw.polygon(surface, (250, 220, 60), [(center[0], center[1] - 7), (center[0] + 7, center[1] + 5), (center[0] - 7, center[1] + 5)])
+        pygame.draw.polygon(surface, (30, 30, 30), [(center[0], center[1] - 7), (center[0] + 7, center[1] + 5), (center[0] - 7, center[1] + 5)], 2)
+
+
+class Blast:
+    """Vizuální efekt výbuchu (zvětšující se kruhy)."""
+
+    def __init__(self, pos: Vector2, radius: float, life: float = 0.45):
+        self.pos = Vector2(pos)
+        self.radius = radius
+        self.life = self.max_life = life
+
+    def update(self, dt: float) -> None:
+        self.life -= dt
+
+    def draw(self, surface, cam: Vector2) -> None:
+        progress = 1.0 - clamp(self.life / self.max_life, 0.0, 1.0)
+        radius = int(self.radius * (0.25 + 0.75 * math.sqrt(progress)))
+        size = radius * 2 + 4
+        glow = pygame.Surface((size, size), pygame.SRCALPHA)
+        alpha = int(190 * (1.0 - progress))
+        pygame.draw.circle(glow, (255, 150, 40, alpha), (size // 2, size // 2), radius)
+        pygame.draw.circle(glow, (255, 235, 150, min(255, alpha + 40)), (size // 2, size // 2), int(radius * 0.55))
+        pygame.draw.circle(glow, (255, 255, 255, alpha), (size // 2, size // 2), radius, 3)
+        surface.blit(glow, (self.pos.x - cam.x - size // 2, self.pos.y - cam.y - size // 2))
+
+
+PICKUP_COLORS = {"health": (230, 60, 60), "ammo": (230, 200, 70), "weapon": (90, 170, 240), "grenade": (120, 170, 80)}
 
 
 class Pickup:
     radius = 16
 
     def __init__(self, kind: str, pos: Vector2, weapon_key: Optional[str] = None, life: float = 18.0, beacon: bool = False):
+        self.id = next(_zombie_ids)
         self.kind = kind
         self.pos = Vector2(pos)
         self.weapon_key = weapon_key
@@ -385,6 +536,11 @@ class Pickup:
             pygame.draw.rect(surface, (84, 96, 56), box, border_radius=4)
             for i in range(3):
                 pygame.draw.rect(surface, (235, 200, 80), (box.x + 5 + i * 8, box.y + 5, 5, box.height - 10))
+        elif self.kind == "grenade":
+            pygame.draw.rect(surface, (40, 52, 36), box, border_radius=4)
+            pygame.draw.circle(surface, (96, 124, 78), (box.centerx, box.centery + 2), 8)
+            pygame.draw.circle(surface, (30, 42, 28), (box.centerx, box.centery + 2), 8, 2)
+            pygame.draw.rect(surface, (190, 190, 190), (box.centerx - 3, box.y + 3, 6, 5))
         else:
             spec = WEAPONS[self.weapon_key]
             pygame.draw.rect(surface, (35, 45, 60), box, border_radius=4)

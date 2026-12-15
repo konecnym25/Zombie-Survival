@@ -95,6 +95,8 @@ class SoundBank:
             "cleared": make(_tone(0.12, 500, 500, 6) + _tone(0.12, 650, 650, 6) + _tone(0.25, 800, 800, 5), 0.35),
             "groan": make(_tone(0.7, 95, 60, 2.2, square=True, vibrato=9), 0.18),
             "death": make(_mix(_tone(1.2, 280, 35, 2.5), _noise(0.6, 4, 0.9, 11)), 0.5),
+            "explosion": make(_mix(_noise(0.9, 4.5, 0.82, 12), _tone(0.7, 90, 25, 5), _noise(0.25, 18, 0.3, 13)), 0.75),
+            "bonus": make(_tone(0.1, 440, 440, 7) + _tone(0.1, 554, 554, 7) + _tone(0.1, 659, 659, 7) + _tone(0.3, 880, 880, 5), 0.35),
         }
 
     def play(self, name: str, volume: float = 1.0) -> None:
